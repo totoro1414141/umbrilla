@@ -1,1 +1,188 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include "DFRobotDFPlayerMini.h"
 
+// ================================
+// PIN CONFIGURATION
+// ================================
+
+// RFID RC522
+#define RFID_SS_PIN  21
+#define RFID_RST_PIN 22
+
+// DFPlayer Mini
+#define DFPLAYER_RX 26
+#define DFPLAYER_TX 27
+
+// Relay
+#define RELAY_PIN 32
+
+// Relay configuration
+const bool RELAY_ACTIVE_HIGH = false;
+const int RELAY_IMPULSE_MS = 1500;
+
+// ================================
+// OBJECTS
+// ================================
+
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
+
+DFRobotDFPlayerMini dfplayer;
+HardwareSerial dfSerial(2);
+
+bool dfReady = false;
+
+// ================================
+// RELAY
+// ================================
+
+void relayOff() {
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_HIGH ? LOW : HIGH);
+}
+
+void relayOn() {
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_HIGH ? HIGH : LOW);
+}
+
+void testRelay() {
+  Serial.println("RELAY: ON");
+  relayOn();
+
+  delay(RELAY_IMPULSE_MS);
+
+  relayOff();
+  Serial.println("RELAY: OFF");
+}
+
+// ================================
+// RFID UID
+// ================================
+
+String uidToString() {
+  String uid = "";
+
+  for (byte i = 0; i < rfid.uid.size; i++) {
+    if (rfid.uid.uidByte[i] < 0x10) {
+      uid += "0";
+    }
+
+    uid += String(rfid.uid.uidByte[i], HEX);
+
+    if (i < rfid.uid.size - 1) {
+      uid += " ";
+    }
+  }
+
+  uid.toUpperCase();
+  return uid;
+}
+
+// ================================
+// SETUP
+// ================================
+
+void setup() {
+
+  Serial.begin(115200);
+  delay(500);
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println(" UMBRELLA HARDWARE TEST");
+  Serial.println(" ESP32-WROVER-E");
+  Serial.println("================================");
+
+  // Relay initialization
+  digitalWrite(RELAY_PIN, RELAY_ACTIVE_HIGH ? LOW : HIGH);
+  pinMode(RELAY_PIN, OUTPUT);
+  relayOff();
+
+  Serial.println("[OK] Relay initialized");
+
+  // SPI + RFID
+  SPI.begin();
+
+  rfid.PCD_Init();
+  delay(50);
+
+  byte version = rfid.PCD_ReadRegister(
+    MFRC522::VersionReg
+  );
+
+  Serial.print("RFID version: 0x");
+  Serial.println(version, HEX);
+
+  if (version == 0x00 || version == 0xFF) {
+    Serial.println("[ERROR] RFID not detected!");
+  } else {
+    Serial.println("[OK] RFID initialized");
+  }
+
+  // DFPlayer
+  dfSerial.begin(
+    9600,
+    SERIAL_8N1,
+    DFPLAYER_RX,
+    DFPLAYER_TX
+  );
+
+  delay(500);
+
+  Serial.print("DFPlayer: ");
+
+  if (dfplayer.begin(dfSerial)) {
+    dfReady = true;
+
+    dfplayer.volume(25);
+
+    Serial.println("[OK] Audio initialized");
+  } else {
+    Serial.println("[ERROR] DFPlayer not detected!");
+  }
+
+  Serial.println();
+  Serial.println("READY. Scan RFID card.");
+}
+
+// ================================
+// LOOP
+// ================================
+
+void loop() {
+
+  if (!rfid.PICC_IsNewCardPresent()) {
+    return;
+  }
+
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println(" RFID CARD DETECTED");
+
+  String uid = uidToString();
+
+  Serial.print("CARD UID: ");
+  Serial.println(uid);
+
+  Serial.println("================================");
+
+  // Relay test
+  testRelay();
+
+  // Audio test
+  if (dfReady) {
+    Serial.println("AUDIO: Playing track 1");
+    dfplayer.play(1);
+  } else {
+    Serial.println("AUDIO: DFPlayer unavailable");
+  }
+
+  // Stop RFID communication
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  delay(1000);
+}
