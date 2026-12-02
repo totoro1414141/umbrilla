@@ -15,7 +15,7 @@
 const char* WIFI_SSID     = "Vtf1234";
 const char* WIFI_PASSWORD = "12121212";
 //сервер сейчас: http://83.141.95.60:8000
-const char* URL_CARD      = "http://77.221.158.172/api/rent/";
+const char* URL_CARD      = "http://83.141.95.60:8000/api/rent/";
 const char* DEVICE_TOKEN  = "BMSTU2026";
 
 // Пины
