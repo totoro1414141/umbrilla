@@ -1,279 +1,755 @@
-/*
- * ==========================================================
- *  Umbria — Стойка аренды зонтов
- *  Один считыватель карт, реле с двойным щелчком
- * ==========================================================
- */
-
 #include <WiFi.h>
-#include <HTTPClient.h>
+#include <WebServer.h>
 #include <SPI.h>
 #include <MFRC522.h>
-#include "DFRobotDFPlayerMini.h"
+#include <DFRobotDFPlayerMini.h>
 
-// ──────────────── НАСТРОЙКИ ────────────────
-const char* WIFI_SSID     = "Vtf1234";
-const char* WIFI_PASSWORD = "12121212";
-//сервер сейчас: http://83.141.95.60:8000
-const char* URL_CARD      = "http://83.141.95.60:8000/api/rent/";
-const char* DEVICE_TOKEN  = "BMSTU2026";
+// ==================================================
+// НАСТРОЙКИ WIFI
+// ==================================================
 
-// Пины
-#define RFID_SS_PIN     21
-#define RFID_RST_PIN    22
-#define DFPLAYER_RX     26
-#define DFPLAYER_TX     27
-#define DFPLAYER_VOL    25
-#define RELAY_PIN       32
+const char* WIFI_SSID = "Umbrella_Network";
+const char* WIFI_PASSWORD = "Umbrella2026";
 
-// 🎯 НАСТРОЙКА РЕЛЕ
-// HIGH-active: модуль срабатывает по +3.3V на IN (большинство китайских)
-// LOW-active:  модуль срабатывает по 0V на IN (некоторые модули)
-const bool RELAY_ACTIVE_HIGH  = false;
-const int  RELAY_IMPULSE_MS   = 1500;   // 3 сек открыто
+IPAddress localIP(192, 168, 4, 1);
+IPAddress gateway(192, 168, 4, 1);
+IPAddress subnet(255, 255, 255, 0);
 
-const unsigned long READ_COOLDOWN_MS = 1500;
+WebServer server(80);
 
-// ──────────────── ОБЪЕКТЫ ────────────────
-MFRC522               rfid(RFID_SS_PIN, RFID_RST_PIN);
-DFRobotDFPlayerMini   dfplayer;
-HardwareSerial        dfSerial(2);
+// ==================================================
+// RFID RC522
+// ==================================================
 
-bool          dfReady          = false;
-String        lastUid          = "";
-unsigned long lastReadTime     = 0;
+#define RFID_SS_PIN  5
+#define RFID_RST_PIN 22
 
-// ──────────────── РЕЛЕ ────────────────
-void relayOff() {
-  digitalWrite(RELAY_PIN, RELAY_ACTIVE_HIGH ? LOW : HIGH);
-}
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 
-void relayOn() {
-  digitalWrite(RELAY_PIN, RELAY_ACTIVE_HIGH ? HIGH : LOW);
-}
+// Обычные пользовательские карты
 
-void initRelay() {
-  // Сначала выставляем уровень "выключено", потом делаем пин выходом
-  // Иначе при загрузке ESP может на доли секунды дёрнуть пин
-  digitalWrite(RELAY_PIN, RELAY_ACTIVE_HIGH ? LOW : HIGH);
-  pinMode(RELAY_PIN, OUTPUT);
-  delay(50);
-  relayOff();
-  Serial.println("🔧 Реле инициализировано");
-}
+byte card1[] = {0x09, 0xFE, 0x0C, 0xB4};
+byte card2[] = {0x93, 0x94, 0x31, 0x30};
+
+// Аварийная карта для открытия замка
+
+byte emergencyCard[] = {0x39, 0xBC, 0x02, 0x07};
+
+const byte CARD_LENGTH = 4;
+
+unsigned long lastCardRead = 0;
+const unsigned long CARD_DELAY = 1200;
+
+// ==================================================
+// DFPLAYER MINI
+// ==================================================
+
+HardwareSerial dfSerial(2);
+DFRobotDFPlayerMini dfPlayer;
+
+#define DFPLAYER_RX 26
+#define DFPLAYER_TX 27
+
+bool dfPlayerReady = false;
+
+// ==================================================
+// РЕЛЕ ЗАМКА
+// ==================================================
+
+#define RELAY_LOCK 32
+
+const unsigned long LOCK_TIME = 1500;
+
+bool lockIsOpen = false;
+unsigned long lockOpenTime = 0;
+
+// HIGH = замок открыт
+// LOW  = замок закрыт
 
 void openLock() {
-  Serial.println();
-  Serial.println("┌─────────────────────────┐");
-  Serial.println("│  🔓 ОТКРЫВАЮ ЗАМОК      │");
-  Serial.println("└─────────────────────────┘");
-  
-  Serial.println("  ► Щелчок 1 (включаем реле)");
-  relayOn();
-  
-  Serial.printf("  ⏱  Держим %d мс...\n", RELAY_IMPULSE_MS);
-  delay(RELAY_IMPULSE_MS);
-  
-  Serial.println("  ► Щелчок 2 (выключаем реле)");
-  relayOff();
-  
-  delay(100);
-  Serial.println("  🔒 Замок закрыт");
-  Serial.println();
+
+  digitalWrite(RELAY_LOCK, HIGH);
+
+  lockIsOpen = true;
+  lockOpenTime = millis();
+
+  Serial.println("ЗАМОК ОТКРЫТ");
 }
 
+void updateLock() {
 
+  if (lockIsOpen &&
+      millis() - lockOpenTime >= LOCK_TIME) {
 
-// ──────────────── УТИЛИТЫ ────────────────
-String uidToString(const MFRC522::Uid &uid) {
-  String r = "";
-  for (byte i = 0; i < uid.size; i++) {
-    if (uid.uidByte[i] < 0x10) r += "0";
-    r += String(uid.uidByte[i], HEX);
-    if (i < uid.size - 1) r += " ";
-  }
-  r.toUpperCase();
-  return r;
-}
+    digitalWrite(RELAY_LOCK, LOW);
 
-void playPhrase(int num) {
-  if (!dfReady || num <= 0) return;
-  Serial.printf("🔊 Фраза %d\n", num);
-  dfplayer.play(num);
-}
+    lockIsOpen = false;
 
-int jsonGetInt(const String &resp, const String &key, int def = 0) {
-  int idx = resp.indexOf("\"" + key + "\"");
-  if (idx == -1) return def;
-  idx = resp.indexOf(":", idx);
-  if (idx == -1) return def;
-  idx++;
-  while (idx < (int)resp.length() &&
-         (resp[idx] == ' ' || resp[idx] == '"')) idx++;
-  int end = idx;
-  while (end < (int)resp.length() &&
-         (isdigit(resp[end]) || resp[end] == '-')) end++;
-  if (end == idx) return def;
-  return resp.substring(idx, end).toInt();
-}
-
-bool jsonGetBool(const String &resp, const String &key) {
-  int idx = resp.indexOf("\"" + key + "\"");
-  if (idx == -1) return false;
-  idx = resp.indexOf(":", idx);
-  if (idx == -1) return false;
-  String tail = resp.substring(idx, min((int)resp.length(), idx + 20));
-  return tail.indexOf("true") != -1;
-}
-
-String jsonGetStr(const String &resp, const String &key) {
-  int idx = resp.indexOf("\"" + key + "\"");
-  if (idx == -1) return "";
-  idx = resp.indexOf(":", idx);
-  if (idx == -1) return "";
-  int q1 = resp.indexOf("\"", idx);
-  if (q1 == -1) return "";
-  int q2 = resp.indexOf("\"", q1 + 1);
-  if (q2 == -1) return "";
-  return resp.substring(q1 + 1, q2);
-}
-
-// ──────────────── WI-FI ────────────────
-void connectWiFi() {
-  Serial.print("📶 Wi-Fi: ");
-  Serial.println(WIFI_SSID);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  unsigned long t = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t < 20000) {
-    delay(500); Serial.print(".");
-  }
-  Serial.println();
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("✅ IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("❌ Wi-Fi нет");
+    Serial.println("ЗАМОК ЗАКРЫТ");
   }
 }
 
-// ──────────────── HTTP POST ────────────────
-String httpPost(const char* url, const String &body) {
-  if (WiFi.status() != WL_CONNECTED) {
-    connectWiFi();
-    if (WiFi.status() != WL_CONNECTED) return "";
-  }
+// ==================================================
+// ГОЛОСОВЫЕ СООБЩЕНИЯ
+// ==================================================
 
-  HTTPClient http;
-  if (!http.begin(url)) return "";
+void playSound(byte number) {
 
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-Token", DEVICE_TOKEN);
-  http.setTimeout(10000);
+  if (!dfPlayerReady) {
 
-  Serial.print("→ POST "); Serial.println(url);
-  Serial.print("  body: "); Serial.println(body);
+    Serial.println("ОШИБКА: DFPLAYER НЕ ГОТОВ");
 
-  int code = http.POST(body);
-  Serial.printf("  HTTP %d\n", code);
-
-  String resp = "";
-  if (code > 0) {
-    resp = http.getString();
-    Serial.print("  resp: "); Serial.println(resp);
-  } else {
-    Serial.print("  err:  "); Serial.println(http.errorToString(code));
-  }
-  http.end();
-  return resp;
-}
-
-// 🎯 Обработать ответ от сервера
-void handleResponse(const String &resp) {
-  if (resp.length() == 0) {
-    playPhrase(5);
     return;
   }
 
-  String action = jsonGetStr(resp, "action");
-  int    sound  = jsonGetInt(resp, "sound", 0);
-  bool   openDr = jsonGetBool(resp, "open_door");
+  Serial.print("ВОСПРОИЗВОДИТСЯ СООБЩЕНИЕ №");
+  Serial.println(number);
 
-  Serial.printf("  → action=%s sound=%d open=%d\n",
-                action.c_str(), sound, openDr ? 1 : 0);
-
-  // 🎯 СНАЧАЛА открываем замок (механика), ПОТОМ играем звук
-  if (openDr) openLock();
-  if (sound > 0) playPhrase(sound);
+  dfPlayer.play(number);
 }
 
-// ──────────────── SETUP ────────────────
-void setup() {
-  Serial.begin(115200);
-  delay(500);
+// 1 — Возьмите, пожалуйста, зонт
+// 2 — Положите зонт в бокс
+// 3 — Зонт возвращён
+// 4 — Карта не зарегистрирована
+// 5 — Свободных зонтов нет
 
-  Serial.println();
-  Serial.println("╔══════════════════════════════════════╗");
-  Serial.println("║   Umbria — Стойка зонтов             ║");
-  Serial.println("╚══════════════════════════════════════╝");
+// ==================================================
+// ДАННЫЕ ОТ ESP8266
+// ==================================================
 
-  // 🎯 РЕЛЕ — инициализируем самым первым делом
-  initRelay();
-  
-  // 🧪 Раскомментируйте для проверки реле при каждой загрузке:
-  // testRelay();
+bool umbrellaPresent = false;
+bool drying = false;
+bool sensorError = true;
 
-  connectWiFi();
+float temperature = 0;
+float humidity = 0;
 
-  // RFID
-  SPI.begin();
-  Serial.print("🔷 RFID... ");
-  rfid.PCD_Init();
-  Serial.println("ok");
+bool statusReceived = false;
 
-  // DFPlayer
-  Serial.print("🔷 DFPlayer... ");
-  dfSerial.begin(9600, SERIAL_8N1, DFPLAYER_RX, DFPLAYER_TX);
-  delay(300);
-  if (dfplayer.begin(dfSerial, true, true)) {
-    dfplayer.volume(DFPLAYER_VOL);
-    dfReady = true;
-    delay(300);
-    int files = dfplayer.readFileCounts();
-    Serial.printf("ok (на SD %d файлов)\n", files);
-  } else {
-    Serial.println("FAIL");
+unsigned long lastStatusTime = 0;
+
+const unsigned long STATUS_TIMEOUT = 7000;
+
+// ==================================================
+// СОСТОЯНИЕ АРЕНДЫ
+// ==================================================
+
+bool hasBorrower = false;
+
+bool awaitingPickup = false;
+bool awaitingReturn = false;
+
+bool umbrellaWasRemoved = false;
+
+byte borrowerUID[CARD_LENGTH];
+
+// ==================================================
+// ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ JSON
+// ==================================================
+
+String getJsonValue(String json, String key) {
+
+  String searchKey = "\"" + key + "\"";
+
+  int position = json.indexOf(searchKey);
+
+  if (position < 0) {
+    return "";
   }
 
-  Serial.println();
-  Serial.println("✨ Готово. Приложите карту.");
+  position = json.indexOf(':', position);
+
+  if (position < 0) {
+    return "";
+  }
+
+  int start = position + 1;
+
+  while (start < json.length() &&
+         json[start] == ' ') {
+    start++;
+  }
+
+  int end = start;
+
+  while (end < json.length() &&
+         json[end] != ',' &&
+         json[end] != '}') {
+    end++;
+  }
+
+  String value = json.substring(start, end);
+
+  value.trim();
+
+  return value;
 }
 
-// ──────────────── LOOP ────────────────
-void loop() {
-  if (!rfid.PICC_IsNewCardPresent()) return;
-  if (!rfid.PICC_ReadCardSerial())   return;
+bool jsonBool(String json, String key) {
 
-  String uid = uidToString(rfid.uid);
+  String value = getJsonValue(json, key);
 
-  if (uid == lastUid && millis() - lastReadTime < READ_COOLDOWN_MS) {
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
+  return value == "true";
+}
+
+// ==================================================
+// ЗАВЕРШЕНИЕ АРЕНДЫ
+// ==================================================
+
+void finishRental() {
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("ЗОНТ УСПЕШНО ВОЗВРАЩЕН!");
+  Serial.println("АРЕНДА ЗАВЕРШЕНА");
+  Serial.println("================================");
+
+  playSound(3);
+
+  hasBorrower = false;
+
+  awaitingPickup = false;
+  awaitingReturn = false;
+
+  umbrellaWasRemoved = false;
+}
+
+// ==================================================
+// ПРИЕМ ДАННЫХ ОТ ESP8266
+// ==================================================
+
+void handleStatus() {
+
+  String body = server.arg("plain");
+
+  Serial.println();
+  Serial.println("===== ПОЛУЧЕНЫ ДАННЫЕ ОТ ESP8266 =====");
+
+  Serial.println(body);
+
+  if (body.length() == 0) {
+
+    server.send(
+      400,
+      "application/json",
+      "{\"error\":\"empty body\"}"
+    );
+
     return;
   }
-  lastUid      = uid;
-  lastReadTime = millis();
+
+  umbrellaPresent = jsonBool(body, "umbrella_present");
+
+  drying = jsonBool(body, "is_drying");
+
+  sensorError = jsonBool(body, "sensor_error");
+
+  String tempValue = getJsonValue(body, "temperature");
+  String humValue = getJsonValue(body, "humidity");
+
+  if (!sensorError &&
+      tempValue.length() > 0 &&
+      humValue.length() > 0 &&
+      tempValue != "null" &&
+      humValue != "null") {
+
+    temperature = tempValue.toFloat();
+    humidity = humValue.toFloat();
+
+  } else {
+
+    sensorError = true;
+  }
+
+  statusReceived = true;
+
+  lastStatusTime = millis();
+
+  Serial.print("НАЛИЧИЕ ЗОНТА: ");
+
+  Serial.println(
+    umbrellaPresent ? "ЗОНТ В БОКСЕ" : "ЗОНТА НЕТ"
+  );
+
+  Serial.print("СУШКА: ");
+
+  Serial.println(
+    drying ? "ВКЛЮЧЕНА" : "ВЫКЛЮЧЕНА"
+  );
+
+  if (!sensorError) {
+
+    Serial.print("ТЕМПЕРАТУРА: ");
+    Serial.print(temperature);
+    Serial.println(" C");
+
+    Serial.print("ВЛАЖНОСТЬ: ");
+    Serial.print(humidity);
+    Serial.println(" %");
+
+  } else {
+
+    Serial.println("ОШИБКА ДАТЧИКОВ");
+  }
+
+  // Если зонт забрали, ожидаем его возвращения
+
+  if (hasBorrower && awaitingReturn) {
+
+    if (!umbrellaPresent) {
+
+      umbrellaWasRemoved = true;
+    }
+
+    // Зонт отсутствовал, а теперь снова обнаружен
+
+    if (umbrellaWasRemoved && umbrellaPresent) {
+
+      finishRental();
+    }
+  }
+
+  Serial.println("======================================");
+
+  server.send(
+    200,
+    "application/json",
+    "{\"status\":\"ok\"}"
+  );
+}
+
+// ==================================================
+// СРАВНЕНИЕ UID
+// ==================================================
+
+bool compareUID(byte* scannedUID, byte* savedUID) {
+
+  for (byte i = 0; i < CARD_LENGTH; i++) {
+
+    if (scannedUID[i] != savedUID[i]) {
+
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool isRegisteredCard(byte* uid) {
+
+  if (compareUID(uid, card1)) {
+    return true;
+  }
+
+  if (compareUID(uid, card2)) {
+    return true;
+  }
+
+  return false;
+}
+
+bool isEmergencyCard(byte* uid) {
+
+  return compareUID(uid, emergencyCard);
+}
+
+bool isBorrowerCard(byte* uid) {
+
+  return compareUID(uid, borrowerUID);
+}
+
+// ==================================================
+// ОБРАБОТКА КАРТЫ
+// ==================================================
+
+void processCard(byte* uid) {
 
   Serial.println();
-  Serial.println("═══════════════════════════════════════");
-  Serial.print("💳 КАРТА: "); Serial.println(uid);
-  Serial.println("═══════════════════════════════════════");
+  Serial.println("================================");
+  Serial.println("ОБНАРУЖЕНА RFID-КАРТА");
 
-  String body = "{\"card\":\"" + uid + "\",\"box_has_umbrella\":true}";
-  String resp = httpPost(URL_CARD, body);
-  handleResponse(resp);
+  Serial.print("UID КАРТЫ: ");
+
+  for (byte i = 0; i < CARD_LENGTH; i++) {
+
+    if (uid[i] < 0x10) {
+      Serial.print("0");
+    }
+
+    Serial.print(uid[i], HEX);
+
+    Serial.print(" ");
+  }
+
+  Serial.println();
+
+  // -----------------------------------------------
+  // АВАРИЙНЫЙ ПРОПУСК
+  // -----------------------------------------------
+
+  if (isEmergencyCard(uid)) {
+
+    Serial.println("АВАРИЙНЫЙ ПРОПУСК РАСПОЗНАН");
+    Serial.println("ПРИНУДИТЕЛЬНОЕ ОТКРЫТИЕ ЗАМКА");
+
+    openLock();
+
+    Serial.println("СОСТОЯНИЕ АРЕНДЫ НЕ ИЗМЕНЕНО");
+
+    return;
+  }
+
+  // -----------------------------------------------
+  // ПРОВЕРКА РЕГИСТРАЦИИ
+  // -----------------------------------------------
+
+  if (!isRegisteredCard(uid)) {
+
+    Serial.println("КАРТА НЕ ЗАРЕГИСТРИРОВАНА");
+
+    playSound(4);
+
+    return;
+  }
+  // -----------------------------------------------
+  // ПРОВЕРКА СВЯЗИ
+  // -----------------------------------------------
+
+  bool connectionOK =
+    statusReceived &&
+    millis() - lastStatusTime <= STATUS_TIMEOUT;
+
+  if (!connectionOK) {
+
+    Serial.println("НЕТ СВЯЗИ С ESP8266");
+
+    return;
+  }
+
+  // -----------------------------------------------
+  // ПРОВЕРКА ДАТЧИКОВ
+  // -----------------------------------------------
+
+  if (sensorError) {
+
+    Serial.println("ОШИБКА ДАТЧИКОВ");
+
+    return;
+  }
+
+  // =================================================
+  // СЦЕНАРИЙ 1. ЗОНТ СВОБОДЕН
+  // =================================================
+
+  if (!hasBorrower) {
+
+    if (!umbrellaPresent) {
+
+      Serial.println("СВОБОДНЫХ ЗОНТОВ НЕТ");
+
+      playSound(5);
+
+      return;
+    }
+
+    // Сохраняем карту владельца
+
+    for (byte i = 0; i < CARD_LENGTH; i++) {
+
+      borrowerUID[i] = uid[i];
+    }
+
+    hasBorrower = true;
+
+    awaitingPickup = true;
+    awaitingReturn = false;
+
+    umbrellaWasRemoved = false;
+
+    Serial.println("НАЧАТА АРЕНДА ЗОНТА");
+    Serial.println("ОЖИДАЕТСЯ, ЧТО ПОЛЬЗОВАТЕЛЬ ЗАБЕРЕТ ЗОНТ");
+
+    playSound(1);
+
+    openLock();
+
+    return;
+  }
+
+  // =================================================
+  // СЦЕНАРИЙ 2. ЗОНТ УЖЕ ВЫДАН ДРУГОМУ ПОЛЬЗОВАТЕЛЮ
+  // =================================================
+
+  if (!isBorrowerCard(uid)) {
+
+    Serial.println("ЗОНТ УЖЕ ВЫДАН ДРУГОМУ ПОЛЬЗОВАТЕЛЮ");
+
+    playSound(5);
+
+    return;
+  }
+
+  // =================================================
+  // СЦЕНАРИЙ 3. ПОЛЬЗОВАТЕЛЬ ЗАБИРАЕТ ЗОНТ
+  // =================================================
+
+  if (awaitingPickup) {
+
+    if (umbrellaPresent) {
+
+      Serial.println("ЗОНТ ВСЕ ЕЩЕ В БОКСЕ");
+      Serial.println("ПОВТОРНОЕ ОТКРЫТИЕ ДЛЯ ПОЛУЧЕНИЯ");
+
+      playSound(1);
+
+      openLock();
+
+      return;
+    }
+
+    // Зонт уже забрали.
+    // Теперь пользователь может начать возврат.
+
+    awaitingPickup = false;
+
+    Serial.println("ЗОНТ ЗАБРАН ПОЛЬЗОВАТЕЛЕМ");
+  }
+
+  // =================================================
+  // СЦЕНАРИЙ 4. ВОЗВРАТ ЗОНТА
+  // =================================================
+
+  if (!awaitingReturn) {
+
+    awaitingReturn = true;
+
+    umbrellaWasRemoved = !umbrellaPresent;
+
+    Serial.println("НАЧАТ ПРОЦЕСС ВОЗВРАТА");
+
+    playSound(2);
+
+    openLock();
+
+    return;
+  }
+
+  // =================================================
+  // СЦЕНАРИЙ 5. ПОВТОРНОЕ ОТКРЫТИЕ ПРИ ВОЗВРАТЕ
+  // =================================================
+
+  if (awaitingReturn) {
+
+    if (!umbrellaPresent) {
+
+      Serial.println("ЗОНТ ЕЩЕ НЕ ВЕРНУТ");
+      Serial.println("ПОВТОРНОЕ ОТКРЫТИЕ ДЛЯ ВОЗВРАТА");
+
+      playSound(2);
+
+      openLock();
+
+      return;
+    }
+
+    Serial.println("ЗОНТ УЖЕ ОБНАРУЖЕН В БОКСЕ");
+    Serial.println("ОЖИДАЕТСЯ ПОДТВЕРЖДЕНИЕ ВОЗВРАТА");
+
+    return;
+  }
+}
+
+// ==================================================
+// СЧИТЫВАНИЕ RFID
+// ==================================================
+
+void checkRFID() {
+
+  if (millis() - lastCardRead < CARD_DELAY) {
+
+    return;
+  }
+
+  if (!rfid.PICC_IsNewCardPresent()) {
+
+    return;
+  }
+
+  if (!rfid.PICC_ReadCardSerial()) {
+
+    return;
+  }
+
+  lastCardRead = millis();
+
+  if (rfid.uid.size == CARD_LENGTH) {
+
+    processCard(rfid.uid.uidByte);
+
+  } else {
+
+    Serial.println("ОШИБКА: НЕПОДХОДЯЩАЯ ДЛИНА UID");
+  }
 
   rfid.PICC_HaltA();
+
   rfid.PCD_StopCrypto1();
+}
+
+// ==================================================
+// ЗАПУСК WIFI
+// ==================================================
+
+void startWiFi() {
+
+  WiFi.mode(WIFI_AP);
+
+  WiFi.softAPConfig(
+    localIP,
+    gateway,
+    subnet
+  );
+
+  bool result = WiFi.softAP(
+    WIFI_SSID,
+    WIFI_PASSWORD
+  );
+
+  if (result) {
+
+    Serial.println("ТОЧКА ДОСТУПА WIFI ЗАПУЩЕНА");
+
+    Serial.print("ИМЯ СЕТИ: ");
+    Serial.println(WIFI_SSID);
+
+    Serial.print("IP-АДРЕС: ");
+    Serial.println(WiFi.softAPIP());
+
+  } else {
+
+    Serial.println("ОШИБКА ЗАПУСКА WIFI");
+  }
+}
+// ==================================================
+// SETUP
+// ==================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
   delay(500);
+
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("СИСТЕМА UMBRELLA");
+  Serial.println("ГЛАВНЫЙ КОНТРОЛЛЕР ESP32");
+  Serial.println("========================================");
+
+  // Реле замка
+
+  pinMode(RELAY_LOCK, OUTPUT);
+
+  digitalWrite(RELAY_LOCK, LOW);
+
+  Serial.println("ЗАМОК: ЗАКРЫТ");
+
+  // RFID
+
+  SPI.begin(
+    18, // SCK
+    19, // MISO
+    23, // MOSI
+    RFID_SS_PIN
+  );
+
+  rfid.PCD_Init();
+
+  delay(100);
+
+  byte version =
+    rfid.PCD_ReadRegister(MFRC522::VersionReg);
+
+  Serial.print("ВЕРСИЯ RFID RC522: 0x");
+
+  Serial.println(version, HEX);
+
+  // DFPlayer
+
+  dfSerial.begin(
+    9600,
+    SERIAL_8N1,
+    DFPLAYER_RX,
+    DFPLAYER_TX
+  );
+
+  Serial.println("ЗАПУСК DFPLAYER...");
+
+  if (dfPlayer.begin(dfSerial)) {
+
+    dfPlayerReady = true;
+
+    dfPlayer.volume(30);
+
+    Serial.println("DFPLAYER ГОТОВ К РАБОТЕ");
+
+  } else {
+
+    dfPlayerReady = false;
+
+    Serial.println("ОШИБКА DFPLAYER");
+  }
+
+  // WIFI
+
+  startWiFi();
+
+  // HTTP
+
+  server.on(
+    "/status",
+    HTTP_POST,
+    handleStatus
+  );
+
+  server.on("/", HTTP_GET, []() {
+
+    server.send(
+      200,
+      "text/plain",
+      "Umbrella ESP32 Server"
+    );
+
+  });
+
+  server.begin();
+
+  Serial.println("HTTP-СЕРВЕР ЗАПУЩЕН");
+
+  Serial.println("ОЖИДАНИЕ ДАННЫХ ОТ ESP8266...");
+
+  Serial.println("========================================");
+}
+
+// ==================================================
+// LOOP
+// ==================================================
+
+void loop() {
+
+  server.handleClient();
+
+  checkRFID();
+
+  updateLock();
+
+  // Контроль связи с ESP8266
+
+  if (statusReceived &&
+      millis() - lastStatusTime > STATUS_TIMEOUT) {
+
+    statusReceived = false;
+
+    Serial.println("ВНИМАНИЕ: ПОТЕРЯНА СВЯЗЬ С ESP8266");
+  }
 }
