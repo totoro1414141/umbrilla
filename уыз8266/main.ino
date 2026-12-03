@@ -39,6 +39,26 @@ const unsigned long UMBRELLA_TIMEOUT = 5000;
 bool umbrellaPresent = false;
 
 // ==================================================
+// АВТОМАТИЧЕСКОЕ ВОССТАНОВЛЕНИЕ RC522
+// ==================================================
+
+unsigned long lastReaderCheck = 0;
+
+const unsigned long READER_CHECK_INTERVAL = 2000;
+
+byte readerErrorCount = 0;
+
+const byte MAX_READER_ERRORS = 3;
+
+bool readerReady = false;
+
+unsigned long lastReaderReset = 0;
+
+// Минимальный интервал между сбросами
+
+const unsigned long RESET_COOLDOWN = 5000;
+
+// ==================================================
 // ДИАГНОСТИКА RFID
 // ==================================================
 
@@ -48,6 +68,7 @@ unsigned long selectErrors = 0;
 unsigned long noTagReads = 0;
 
 unsigned long diagnosticTimer = 0;
+
 const unsigned long DIAGNOSTIC_INTERVAL = 5000;
 
 // ==================================================
@@ -65,6 +86,7 @@ float humidity = 0;
 bool sensorError = true;
 
 unsigned long lastSensorRead = 0;
+
 const unsigned long SENSOR_INTERVAL = 2000;
 
 // ==================================================
@@ -81,9 +103,11 @@ bool drying = false;
 // ==================================================
 
 unsigned long lastWiFiAttempt = 0;
+
 const unsigned long WIFI_RECONNECT_INTERVAL = 5000;
 
 unsigned long lastSendTime = 0;
+
 const unsigned long SEND_INTERVAL = 2000;
 
 // ==================================================
@@ -107,10 +131,124 @@ bool isUmbrellaUID(MFRC522::Uid *uid) {
 }
 
 // ==================================================
+// ПЕРЕИНИЦИАЛИЗАЦИЯ RC522
+// ==================================================
+
+void resetRFID() {
+
+  if (millis() - lastReaderReset < RESET_COOLDOWN &&
+      lastReaderReset != 0) {
+
+    return;
+  }
+
+  lastReaderReset = millis();
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("ОШИБКА СВЯЗИ С RC522");
+  Serial.println("ПЕРЕЗАПУСК RFID-СЧИТЫВАТЕЛЯ");
+  Serial.println("================================");
+
+  readerReady = false;
+
+  // Аппаратный сброс через RST
+
+  pinMode(RFID_RST_PIN, OUTPUT);
+
+  digitalWrite(RFID_RST_PIN, LOW);
+  delay(50);
+
+  digitalWrite(RFID_RST_PIN, HIGH);
+  delay(50);
+
+  // Повторная инициализация SPI
+
+  SPI.begin();
+
+  rfid.PCD_Init();
+
+  delay(50);
+
+  byte version =
+    rfid.PCD_ReadRegister(MFRC522::VersionReg);
+
+  Serial.print("ВЕРСИЯ RC522 ПОСЛЕ СБРОСА: 0x");
+  Serial.println(version, HEX);
+
+  if (version != 0x00 && version != 0xFF) {
+
+    readerReady = true;
+
+    readerErrorCount = 0;
+
+    Serial.println("RC522 УСПЕШНО ВОССТАНОВЛЕН");
+    } else {
+
+    readerReady = false;
+
+    Serial.println("RC522 НЕ ОТВЕЧАЕТ");
+  }
+
+  Serial.println("================================");
+}
+
+// ==================================================
+// ПРОВЕРКА СВЯЗИ С RC522
+// ==================================================
+
+void checkReaderHealth() {
+
+  if (millis() - lastReaderCheck <
+      READER_CHECK_INTERVAL) {
+
+    return;
+  }
+
+  lastReaderCheck = millis();
+
+  byte version =
+    rfid.PCD_ReadRegister(MFRC522::VersionReg);
+
+  // 0x00 и 0xFF обычно означают отсутствие
+  // нормального ответа от считывателя
+
+  if (version == 0x00 || version == 0xFF) {
+
+    readerErrorCount++;
+
+    Serial.print("ОШИБКА ПРОВЕРКИ RC522: ");
+    Serial.print(readerErrorCount);
+    Serial.print("/");
+    Serial.println(MAX_READER_ERRORS);
+
+    if (readerErrorCount >= MAX_READER_ERRORS) {
+
+      resetRFID();
+    }
+
+  } else {
+
+    if (!readerReady) {
+
+      Serial.println("СВЯЗЬ С RC522 ВОССТАНОВЛЕНА");
+    }
+
+    readerReady = true;
+
+    readerErrorCount = 0;
+  }
+}
+
+// ==================================================
 // СЧИТЫВАНИЕ RFID
 // ==================================================
 
 void checkRFID() {
+
+  if (!readerReady) {
+    return;
+  }
 
   if (millis() - lastRFIDCheck < RFID_INTERVAL) {
     return;
@@ -119,6 +257,7 @@ void checkRFID() {
   lastRFIDCheck = millis();
 
   byte bufferATQA[2];
+
   byte bufferSize = sizeof(bufferATQA);
 
   MFRC522::StatusCode status =
@@ -128,6 +267,7 @@ void checkRFID() {
       status != MFRC522::STATUS_COLLISION) {
 
     noTagReads++;
+
     return;
   }
 
@@ -138,6 +278,7 @@ void checkRFID() {
   if (status != MFRC522::STATUS_OK) {
 
     selectErrors++;
+
     return;
   }
 
@@ -164,6 +305,7 @@ void checkRFID() {
   }
 
   rfid.PICC_HaltA();
+
   rfid.PCD_StopCrypto1();
 }
 
@@ -175,6 +317,7 @@ void printRFIDDiagnostics() {
 
   if (millis() - diagnosticTimer <
       DIAGNOSTIC_INTERVAL) {
+
     return;
   }
 
@@ -182,7 +325,8 @@ void printRFIDDiagnostics() {
 
   Serial.println();
   Serial.println("========== ДИАГНОСТИКА RFID ==========");
-  Serial.print("УСПЕШНЫХ СЧИТЫВАНИЙ МЕТКИ ЗОНТА: ");
+
+  Serial.print("УСПЕШНЫХ СЧИТЫВАНИЙ: ");
   Serial.println(umbrellaReads);
 
   Serial.print("ПОСТОРОННИХ МЕТОК: ");
@@ -191,15 +335,16 @@ void printRFIDDiagnostics() {
   Serial.print("ОШИБОК ВЫБОРА КАРТЫ: ");
   Serial.println(selectErrors);
 
-  Serial.print("ОПРОСОВ БЕЗ ОБНАРУЖЕННОЙ МЕТКИ: ");
+  Serial.print("ОПРОСОВ БЕЗ МЕТКИ: ");
   Serial.println(noTagReads);
 
-  Serial.print("ЗОНТ ПО СИСТЕМЕ: ");
+  Serial.print("СВЯЗЬ С RC522: ");
+  Serial.println(readerReady ? "НОРМАЛЬНАЯ" : "НЕТ СВЯЗИ");
+
+  Serial.print("ЗОНТ: ");
   Serial.println(umbrellaPresent ? "В БОКСЕ" : "ОТСУТСТВУЕТ");
 
   Serial.println("======================================");
-
-  // Сбрасываем счётчики для следующего интервала
 
   umbrellaReads = 0;
   otherTagReads = 0;
@@ -228,10 +373,8 @@ void updateUmbrellaPresence() {
   if (previousState && !umbrellaPresent) {
 
     Serial.println();
-    Serial.println("================================");
     Serial.println("МЕТКА НЕ ОБНАРУЖЕНА 5 СЕКУНД");
     Serial.println("ЗОНТ СЧИТАЕТСЯ ОТСУТСТВУЮЩИМ");
-    Serial.println("================================");
   }
 }
 
@@ -246,8 +389,8 @@ void checkSensors() {
   }
 
   lastSensorRead = millis();
-
   float newHumidity = dht.readHumidity();
+
   float newTemperature = dht.readTemperature();
 
   if (isnan(newHumidity) || isnan(newTemperature)) {
@@ -260,6 +403,7 @@ void checkSensors() {
   }
 
   humidity = newHumidity;
+
   temperature = newTemperature;
 
   sensorError = false;
@@ -333,6 +477,7 @@ void connectWiFi() {
 
   if (millis() - lastWiFiAttempt <
       WIFI_RECONNECT_INTERVAL) {
+
     return;
   }
 
@@ -344,7 +489,7 @@ void connectWiFi() {
 }
 
 // ==================================================
-// ОТПРАВКА ДАННЫХ ESP32
+// ОТПРАВКА ДАННЫХ НА ESP32
 // ==================================================
 
 void sendStatus() {
@@ -394,6 +539,7 @@ void sendStatus() {
   int httpCode = http.POST(json);
 
   if (httpCode > 0) {
+
     Serial.print("ОТПРАВКА НА ESP32: ");
     Serial.println(httpCode);
 
@@ -447,7 +593,11 @@ void printSystemStatus() {
   Serial.print("СУШКА: ");
   Serial.println(drying ? "ВКЛЮЧЕНА" : "ВЫКЛЮЧЕНА");
 
+  Serial.print("RC522: ");
+  Serial.println(readerReady ? "ГОТОВ" : "НЕ ОТВЕЧАЕТ");
+
   Serial.print("WIFI: ");
+
   Serial.println(
     WiFi.status() == WL_CONNECTED
     ? "ПОДКЛЮЧЕН"
@@ -471,15 +621,17 @@ void setup() {
   Serial.println("=======================================");
   Serial.println("СИСТЕМА UMBRELLA");
   Serial.println("КОНТРОЛЛЕР ESP8266");
-  Serial.println("ДИАГНОСТИКА RFID");
+  Serial.println("АВТОМАТИЧЕСКОЕ ВОССТАНОВЛЕНИЕ RC522");
   Serial.println("=======================================");
 
-  // Реле сначала выключены
+  // Реле
 
   pinMode(RELAY_HEATER, OUTPUT);
+
   pinMode(RELAY_COOLER, OUTPUT);
 
   digitalWrite(RELAY_HEATER, LOW);
+
   digitalWrite(RELAY_COOLER, LOW);
 
   drying = false;
@@ -504,7 +656,21 @@ void setup() {
     rfid.PCD_ReadRegister(MFRC522::VersionReg);
 
   Serial.print("ВЕРСИЯ RC522: 0x");
+
   Serial.println(version, HEX);
+
+  if (version != 0x00 && version != 0xFF) {
+
+    readerReady = true;
+
+    Serial.println("RC522 ГОТОВ");
+
+  } else {
+
+    readerReady = false;
+
+    Serial.println("RC522 НЕ ОТВЕЧАЕТ");
+  }
 
   // WIFI
 
@@ -529,17 +695,35 @@ void setup() {
 
 void loop() {
 
+  // Проверка работоспособности RC522
+
+  checkReaderHealth();
+
+  // Считывание RFID
+
   checkRFID();
+
+  // Контроль присутствия зонта
 
   updateUmbrellaPresence();
 
+  // Датчики
+
   checkSensors();
+
+  // Сушка
 
   updateDrying();
 
+  // Диагностика
+
   printRFIDDiagnostics();
 
+  // WIFI
+
   connectWiFi();
+
+  // Отправка ESP32
 
   if (millis() - lastSendTime >= SEND_INTERVAL) {
 
@@ -547,6 +731,8 @@ void loop() {
 
     sendStatus();
   }
+
+  // Общая информация
 
   printSystemStatus();
 }
